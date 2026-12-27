@@ -137,10 +137,6 @@ impl Context {
         self.spn = Some(format!("MSSQLSvc/{}:{}", host.as_ref(), port));
     }
 
-    #[cfg(any(
-        windows,
-        all(unix, any(feature = "integrated-auth-gssapi", feature = "sspi-rs"))
-    ))]
     pub fn spn(&self) -> &str {
         self.spn.as_deref().unwrap_or("")
     }
@@ -252,18 +248,6 @@ mod tests {
         let mut ctx = Context::new();
         ctx.set_spn("dbhost", 1433);
 
-        #[cfg(any(
-            windows,
-            all(unix, any(feature = "integrated-auth-gssapi", feature = "sspi-rs"))
-        ))]
         assert_eq!(ctx.spn(), "MSSQLSvc/dbhost:1433");
-
-        // On platforms without an spn() accessor, at least make sure setting
-        // it doesn't panic.
-        #[cfg(not(any(
-            windows,
-            all(unix, any(feature = "integrated-auth-gssapi", feature = "sspi-rs"))
-        )))]
-        let _ = ctx;
     }
 }

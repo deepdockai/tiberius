@@ -5,7 +5,7 @@
 ))]
 use crate::client::{tls::TlsPreloginWrapper, tls_stream::create_tls_stream};
 use crate::{
-    client::{tls::MaybeTlsStream, AuthMethod, Config},
+    client::{tls::MaybeTlsStream, AuthMethod, Config, SspiClientFactory},
     tds::{
         codec::{
             self, Encode, LoginMessage, Packet, PacketCodec, PacketHeader, PacketStatus,
@@ -18,7 +18,6 @@ use crate::{
 };
 use asynchronous_codec::Framed;
 use bytes::BytesMut;
-#[cfg(any(windows, feature = "integrated-auth-gssapi", feature = "sspi-rs"))]
 use codec::TokenSspi;
 use futures_util::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use futures_util::ready;
@@ -212,7 +211,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             )
             .await?;
 
-        connection.flush_done().await?;
         event!(Level::DEBUG, "Handshake stage: login complete");
 
         // The handshake is done; arm the per-response command timeout now so it
@@ -546,6 +544,68 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         Ok(response)
     }
 
+    async fn login_sspi(
+        mut self,
+        factory: Arc<dyn SspiClientFactory>,
+        mut login: LoginMessage<'_>,
+        encryption: EncryptionLevel,
+    ) -> crate::Result<Self> {
+        const MAX_STEPS: usize = 8;
+
+        fn check_token_len(bytes: &[u8]) -> crate::Result<()> {
+            u16::try_from(bytes.len())
+                .map(|_| ())
+                .map_err(|_| crate::Error::Protocol("SSPI token exceeds 65535 bytes".into()))
+        }
+
+        let mut client = factory.create(self.context.spn()).await?;
+        let first = client.step(None).await?;
+        let initial = first.token.filter(|t| !t.is_empty()).ok_or_else(|| {
+            crate::Error::Protocol("SSPI requires a nonempty initial token".into())
+        })?;
+        check_token_len(&initial)?;
+        login.integrated_security(Some(initial));
+        let id = self.context.next_packet_id();
+        self.send_sensitive_login(PacketHeader::login(id), login.encode_to_boxed_slice()?)
+            .await?;
+        self = self.post_login_encryption(encryption);
+
+        let mut complete = first.complete;
+        let mut steps = 1;
+        while let Some(challenge) = TokenStream::new(&mut self)
+            .sspi_challenge_or_done(complete)
+            .await?
+        {
+            if steps == MAX_STEPS {
+                return Err(crate::Error::Protocol(
+                    format!("SSPI exceeded {MAX_STEPS} steps").into(),
+                ));
+            }
+            let step = client.step(Some(challenge.as_ref())).await?;
+            steps += 1;
+            complete = step.complete;
+            if let Some(bytes) = step.token {
+                if !self.is_eof() {
+                    return Err(crate::Error::Protocol(
+                        "SSPI reply before the server finished its message".into(),
+                    ));
+                }
+                check_token_len(&bytes)?;
+                let header = PacketHeader::sspi(self.context.next_packet_id());
+                if bytes.is_empty() {
+                    // send skips empty payloads.
+                    self.write_to_wire(header, BytesMut::new()).await?;
+                } else {
+                    self.send(header, TokenSspi::new(bytes)).await?;
+                }
+            } else if self.is_eof() {
+                // Without a write, flushed still marks the end of the previous message.
+                self.flushed = false;
+            }
+        }
+        Ok(self)
+    }
+
     /// Defines the login record rules with SQL Server. Authentication with
     /// connection options.
     #[allow(clippy::too_many_arguments)]
@@ -586,6 +646,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         }
 
         match auth {
+            AuthMethod::Sspi(factory) => {
+                return self.login_sspi(factory, login_message, encryption).await;
+            }
             #[cfg(all(windows, feature = "winauth"))]
             AuthMethod::Integrated => {
                 let mut client = NtlmSspiBuilder::new()
@@ -836,6 +899,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             }
         }
 
+        self.flush_done().await?;
         Ok(self)
     }
 

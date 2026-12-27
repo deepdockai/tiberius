@@ -152,12 +152,6 @@ pub enum ReceivedToken {
     // remaining fields are retained for debugging but not otherwise read.
     #[allow(dead_code)]
     LoginAck(TokenLoginAck),
-    // Consumed by `flush_sspi`, which is only compiled with an integrated-auth
-    // backend; without one the payload is decoded but never read.
-    #[cfg_attr(
-        not(any(windows, feature = "integrated-auth-gssapi", feature = "sspi-rs")),
-        allow(dead_code)
-    )]
     Sspi(TokenSspi),
     // TODO(surface): act on negotiated feature acknowledgements.
     #[allow(dead_code)]
@@ -238,6 +232,45 @@ where
                 }
             }
         }
+    }
+
+    /// Return `Some(challenge)` for the next SSPI step or `None` at a successful DONE
+    /// after LOGINACK with a complete client context.
+    pub(crate) async fn sspi_challenge_or_done(
+        self,
+        complete: bool,
+    ) -> crate::Result<Option<TokenSspi>> {
+        enum State {
+            Exchanging,
+            Acknowledged,
+            Redirect(Error),
+        }
+
+        use ReceivedToken::{Done, EnvChange, LoginAck, Sspi};
+        use State::{Acknowledged, Exchanging, Redirect};
+
+        let mut state = Exchanging;
+        let mut stream = self.try_unfold();
+        while let Some(token) = stream.try_next().await? {
+            state = match (state, token) {
+                (_, ReceivedToken::Error(error)) => return Err(Error::Server(error)),
+                (Exchanging, Sspi(challenge)) => return Ok(Some(challenge)),
+                (Exchanging, LoginAck(_)) => Acknowledged,
+                (Exchanging, EnvChange(TokenEnvChange::Routing { .. })) => {
+                    return Err(Error::Protocol("SSPI routing before LOGINACK".into()));
+                }
+                (Acknowledged, EnvChange(TokenEnvChange::Routing { host, port })) => {
+                    Redirect(Error::Routing { host, port })
+                }
+                (Redirect(error), Done(_)) => return Err(error),
+                (Acknowledged, Done(done)) if complete && done.is_final() => return Ok(None),
+                (_, Done(_) | LoginAck(_) | Sspi(_)) => {
+                    return Err(Error::Protocol("Invalid or incomplete SSPI login".into()));
+                }
+                (state, _) => state,
+            };
+        }
+        Err(Error::Protocol("SSPI login ended before DONE".into()))
     }
 
     #[cfg(any(windows, feature = "integrated-auth-gssapi", feature = "sspi-rs"))]
