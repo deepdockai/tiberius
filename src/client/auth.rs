@@ -82,7 +82,7 @@ impl fmt::Debug for dyn SspiClientFactory {
 /// One login's SSPI context, dropped on success, failure or cancellation.
 pub trait SspiClient: Send {
     /// Start with `None`, then process each server challenge. The initial call
-    /// counts toward the limit of eight calls per login.
+    /// counts toward the per-login step limit.
     fn step<'a>(&'a mut self, challenge: Option<&'a [u8]>) -> AuthFuture<'a, SspiStep>;
 }
 

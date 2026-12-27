@@ -197,7 +197,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         let connection = connection.tls_handshake(&config, encryption).await?;
 
         event!(Level::DEBUG, "Handshake stage: sending login");
-        let consumes_done = matches!(config.auth, AuthMethod::Sspi(_));
         let mut connection = connection
             .login(
                 config.auth,
@@ -212,9 +211,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             )
             .await?;
 
-        if !consumes_done {
-            connection.flush_done().await?;
-        }
         event!(Level::DEBUG, "Handshake stage: login complete");
 
         // The handshake is done; arm the per-response command timeout now so it
@@ -556,13 +552,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     ) -> crate::Result<Self> {
         const MAX_STEPS: usize = 8;
 
-        fn checked_token(bytes: Vec<u8>) -> crate::Result<Vec<u8>> {
-            if bytes.len() > u16::MAX as usize {
-                return Err(crate::Error::Protocol(
-                    "SSPI token exceeds 65535 bytes".into(),
-                ));
-            }
-            Ok(bytes)
+        fn check_token_len(bytes: &[u8]) -> crate::Result<()> {
+            u16::try_from(bytes.len())
+                .map(|_| ())
+                .map_err(|_| crate::Error::Protocol("SSPI token exceeds 65535 bytes".into()))
         }
 
         let mut client = factory.create(self.context.spn()).await?;
@@ -570,7 +563,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         let initial = first.token.filter(|t| !t.is_empty()).ok_or_else(|| {
             crate::Error::Protocol("SSPI requires a nonempty initial token".into())
         })?;
-        login.integrated_security(Some(checked_token(initial)?));
+        check_token_len(&initial)?;
+        login.integrated_security(Some(initial));
         let id = self.context.next_packet_id();
         self.send_sensitive_login(PacketHeader::login(id), login.encode_to_boxed_slice()?)
             .await?;
@@ -583,23 +577,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             .await?
         {
             if steps == MAX_STEPS {
-                return Err(crate::Error::Protocol("SSPI exceeded eight steps".into()));
+                return Err(crate::Error::Protocol(
+                    format!("SSPI exceeded {MAX_STEPS} steps").into(),
+                ));
             }
             let step = client.step(Some(challenge.as_ref())).await?;
             steps += 1;
             complete = step.complete;
             if let Some(bytes) = step.token {
-                let bytes = checked_token(bytes)?;
+                if !self.is_eof() {
+                    return Err(crate::Error::Protocol(
+                        "SSPI reply before the server finished its message".into(),
+                    ));
+                }
+                check_token_len(&bytes)?;
                 let header = PacketHeader::sspi(self.context.next_packet_id());
                 if bytes.is_empty() {
-                    // send skips empty payloads. An explicit empty reply to a standalone
-                    // NTLM-in-Negotiate final token is to be verified in the Windows lab.
+                    // send skips empty payloads.
                     self.write_to_wire(header, BytesMut::new()).await?;
                 } else {
                     self.send(header, TokenSspi::new(bytes)).await?;
                 }
             } else if self.is_eof() {
-                // No write resets the message boundary. Read the next server message.
+                // Without a write, flushed still marks the end of the previous message.
                 self.flushed = false;
             }
         }
@@ -899,6 +899,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             }
         }
 
+        self.flush_done().await?;
         Ok(self)
     }
 

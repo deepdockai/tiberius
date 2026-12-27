@@ -234,8 +234,8 @@ where
         }
     }
 
-    /// Yield the connection back to the caller for each challenge. A server may
-    /// instead acknowledge LOGIN7 immediately, without sending any challenge.
+    /// Return `Some(challenge)` for the next SSPI step or `None` at a successful DONE
+    /// after LOGINACK with a complete client context.
     pub(crate) async fn sspi_challenge_or_done(
         self,
         complete: bool,
@@ -256,6 +256,9 @@ where
                 (_, ReceivedToken::Error(error)) => return Err(Error::Server(error)),
                 (Exchanging, Sspi(challenge)) => return Ok(Some(challenge)),
                 (Exchanging, LoginAck(_)) => Acknowledged,
+                (Exchanging, EnvChange(TokenEnvChange::Routing { .. })) => {
+                    return Err(Error::Protocol("SSPI routing before LOGINACK".into()));
+                }
                 (Acknowledged, EnvChange(TokenEnvChange::Routing { host, port })) => {
                     Redirect(Error::Routing { host, port })
                 }

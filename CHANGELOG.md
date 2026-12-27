@@ -3,8 +3,13 @@
 ## Unreleased (Deepdock)
 
 - `AuthMethod::Sspi` accepts a caller-supplied asynchronous context per login.
+  Adding this variant is a breaking change for code that matches `AuthMethod` exhaustively.
+  Each login allows up to 8 steps including the initial call, with at most
+  65,535 bytes per outgoing token.
   Follow-up steps can send a token, send an empty SSPI packet or send nothing.
   The empty reply to a standalone NTLM-in-Negotiate final token is to be verified in the Windows lab.
+  The lab must also verify that SQL Server ignores the wrapped offsets of the
+  zero-length `ibAtchDBFile` and `ibChangePassword` fields with a 65,535-byte LOGIN7 token.
 
 ## Version 0.13.0
 

@@ -19,6 +19,7 @@ const PRELOGIN: &[u8] = &[1, 0, 6, 0, 1, 255, 2]; // ENCRYPT_NOT_SUP
 const CHALLENGE: &[u8] = &[0xed, 3, 0, 1, 2, 3];
 const ACK: &[u8] = &[0xad, 10, 0, 1, 0x74, 0, 0, 4, 0, 16, 0, 0, 0];
 const DONE: &[u8] = &[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const DONE_ERROR: &[u8] = &[0xfd, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const ERROR: &[u8] = &[0xaa, 14, 0, 0x18, 0x48, 0, 0, 1, 14, 0, 0, 0, 0, 0, 0, 0, 0];
 const ROUTE: &[u8] = &[0xe3, 12, 0, 20, 7, 0, 0, 0x99, 5, 1, 0, b'x', 0, 0, 0];
 
@@ -76,6 +77,12 @@ fn step(token: Option<Vec<u8>>, complete: bool) -> Result<SspiStep> {
 
 fn initial(complete: bool) -> Result<SspiStep> {
     step(Some(vec![9, 8]), complete)
+}
+
+fn factory(steps: Script) -> Arc<Factory> {
+    let factory = Arc::new(Factory::default());
+    factory.scripts.lock().unwrap().push_back(steps);
+    factory
 }
 
 fn config(factory: Arc<Factory>) -> Config {
@@ -149,15 +156,14 @@ async fn connect(config: Config, replies: &[&[u8]]) -> (Result<()>, Vec<Message>
 }
 
 async fn run(steps: Script, replies: &[&[u8]]) -> (Result<()>, Vec<Message>) {
-    let factory = Arc::new(Factory::default());
-    factory.scripts.lock().unwrap().push_back(steps);
+    let factory = factory(steps);
     let output = connect(config(factory.clone()), replies).await;
     assert_eq!(factory.dropped.load(Ordering::SeqCst), 1);
     output
 }
 
 #[tokio::test]
-async fn immediate_kerberos_ack_needs_only_login7() {
+async fn complete_first_step_needs_only_login7() {
     let (result, writes) = run(vec![initial(true)], &[&[ACK, DONE].concat()]).await;
     result.unwrap();
     assert_eq!(writes.len(), 1);
@@ -187,21 +193,103 @@ async fn mutual_auth_without_output_keeps_reading_in_this_or_the_next_message() 
 }
 
 #[tokio::test]
-async fn ntlm_reply_and_explicit_empty_reply_use_sspi_packets() {
+async fn rejects_replies_before_the_server_message_ends() {
+    let payload = [CHALLENGE, ACK, DONE].concat();
     for token in [vec![4, 5, 6], vec![]] {
-        let (result, writes) = run(
-            vec![initial(false), step(Some(token.clone()), true)],
-            &[CHALLENGE, &[ACK, DONE].concat()],
-        )
-        .await;
-        result.unwrap();
+        let (result, writes) =
+            run(vec![initial(false), step(Some(token), true)], &[&payload]).await;
+        assert_eq!(writes.len(), 1);
         assert_eq!(login_token(&writes[0]), [9, 8]);
-        assert_eq!(writes[1..], [Message(0x11, token)]);
+        assert_eq!(
+            result,
+            Err(Error::Protocol(
+                "SSPI reply before the server finished its message".into()
+            ))
+        );
     }
 }
 
 #[tokio::test]
-async fn maximum_tokens_survive_fragmentation_and_oversize_never_reaches_wire() {
+async fn peer_verifies_sspi_reply_before_acknowledging_login() {
+    for token in [vec![4, 5, 6], vec![]] {
+        let factory = factory(vec![initial(false), step(Some(token.clone()), true)]);
+        let (stream, mut peer) = duplex(4096);
+        let login = Client::connect(config(factory.clone()), stream.compat_write());
+        tokio::pin!(login);
+        tokio::select! {
+            _ = &mut login => panic!("login finished before LOGINACK"),
+            _ = async {
+                assert_eq!(read_message(&mut peer).await.unwrap().0, 0x12);
+                reply(&mut peer, PRELOGIN).await;
+                assert_eq!(login_token(&read_message(&mut peer).await.unwrap()), [9, 8]);
+                reply(&mut peer, CHALLENGE).await;
+                assert_eq!(read_message(&mut peer).await, Some(Message(0x11, token)));
+            } => {}
+        }
+        reply(&mut peer, &[ACK, DONE].concat()).await;
+        let client = login.await.unwrap();
+        assert_eq!(factory.dropped.load(Ordering::SeqCst), 1);
+        drop(client);
+        assert_eq!(read_message(&mut peer).await, None);
+    }
+}
+
+fn env_change(kind: u8, new: &str, old: &str) -> Vec<u8> {
+    let mut body = vec![kind];
+    for value in [new, old] {
+        body.push(u8::try_from(value.encode_utf16().count()).unwrap());
+        body.extend(value.encode_utf16().flat_map(u16::to_le_bytes));
+    }
+    let mut token = vec![0xe3];
+    token.extend(u16::try_from(body.len()).unwrap().to_le_bytes());
+    token.extend(body);
+    token
+}
+
+#[tokio::test]
+async fn first_query_after_coalesced_login_uses_negotiated_packet_size() {
+    let factory = factory(vec![initial(false), step(None, true)]);
+    let (stream, mut peer) = duplex(4096);
+    reply(&mut peer, PRELOGIN).await;
+    let database = env_change(1, "example", "master");
+    let packet_size = env_change(4, "512", "4096");
+    reply(
+        &mut peer,
+        &[CHALLENGE, &database, ACK, &packet_size, DONE].concat(),
+    )
+    .await;
+    let mut client = Client::connect(config(factory), stream.compat_write())
+        .await
+        .unwrap();
+    assert_eq!(read_message(&mut peer).await.unwrap().0, 0x12);
+    assert_eq!(login_token(&read_message(&mut peer).await.unwrap()), [9, 8]);
+
+    // A stale login boundary makes flush_stream wait for a packet before sending the batch.
+    let sql = "SET NOCOUNT ON;".repeat(20);
+    let respond = async {
+        let mut first = [0; 512];
+        peer.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first[..4], &[1, 0, 2, 0]); // SQL batch, non-final, 512 bytes
+        let Message(kind, rest) = read_message(&mut peer).await.unwrap();
+        assert_eq!(kind, 1);
+        let text = sql
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        // The first packet also carries the 8-byte packet header and 22-byte ALL_HEADERS.
+        assert_eq!([&first[30..], &rest].concat(), text);
+        reply(&mut peer, DONE).await;
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (result, ()) = tokio::join!(client.simple_query(sql.as_str()), respond);
+        assert!(result.unwrap().into_results().await.unwrap().is_empty());
+    })
+    .await
+    .expect("first query stalled after coalesced login");
+}
+
+#[tokio::test]
+async fn client_encodes_fragmented_maximum_tokens_and_rejects_oversize() {
     let finish = [ACK, DONE].concat();
     let max = vec![0x5a; 65_535];
     let (result, writes) = run(
@@ -256,10 +344,7 @@ async fn eight_steps_include_initial_and_silent_steps_and_ninth_never_runs() {
         if count == 7 {
             result.unwrap();
         } else {
-            assert_eq!(
-                result,
-                Err(Error::Protocol("SSPI exceeded eight steps".into()))
-            );
+            assert_eq!(result, Err(Error::Protocol("SSPI exceeded 8 steps".into())));
         }
         assert_eq!(writes[1..], [Message(0x11, vec![7])]);
     }
@@ -267,14 +352,12 @@ async fn eight_steps_include_initial_and_silent_steps_and_ninth_never_runs() {
 
 #[tokio::test]
 async fn requires_ack_then_successful_done_and_latest_client_completion() {
-    let mut failed = DONE.to_vec();
-    failed[1] = 2;
     for payload in [
         DONE.to_vec(),
         ACK.to_vec(),
         [ACK, ACK, DONE].concat(),
         [ACK, CHALLENGE, DONE].concat(),
-        [ACK, &failed].concat(),
+        [ACK, DONE_ERROR].concat(),
     ] {
         let (result, _) = run(vec![initial(true)], &[&payload]).await;
         assert!(matches!(result, Err(Error::Protocol(_))));
@@ -294,6 +377,15 @@ async fn requires_ack_then_successful_done_and_latest_client_completion() {
 }
 
 #[tokio::test]
+async fn rejects_routing_before_login_ack() {
+    let (result, _) = run(vec![initial(true)], &[&[ROUTE, ACK, DONE].concat()]).await;
+    assert_eq!(
+        result,
+        Err(Error::Protocol("SSPI routing before LOGINACK".into()))
+    );
+}
+
+#[tokio::test]
 async fn server_error_takes_precedence_over_routing_and_completion() {
     let (result, _) = run(vec![initial(true)], &[&[ACK, ROUTE, DONE].concat()]).await;
     assert_eq!(
@@ -303,7 +395,10 @@ async fn server_error_takes_precedence_over_routing_and_completion() {
             port: 1433
         })
     );
-    for payload in [[ERROR, DONE].concat(), [ACK, ROUTE, ERROR, DONE].concat()] {
+    for payload in [
+        [ERROR, DONE_ERROR].concat(),
+        [ACK, ROUTE, ERROR, DONE_ERROR].concat(),
+    ] {
         let (result, _) = run(vec![initial(true)], &[&payload]).await;
         assert_eq!(result.unwrap_err().code(), Some(18456));
     }
@@ -342,13 +437,12 @@ async fn malformed_token_and_transport_eof_fail_login() {
 #[tokio::test]
 async fn closed_peer_propagates_login_and_reply_write_failures() {
     for reply_token in [None, Some(vec![]), Some(vec![4])] {
-        let factory = Arc::new(Factory::default());
         let mut steps = vec![initial(false)];
         let challenge = reply_token.is_some();
         if challenge {
             steps.push(step(reply_token, true));
         }
-        factory.scripts.lock().unwrap().push_back(steps);
+        let factory = factory(steps);
         let (stream, mut peer) = duplex(4096);
         let login = Client::connect(config(factory.clone()), stream.compat_write());
         let (result, ()) = tokio::join!(login, async move {
@@ -372,7 +466,7 @@ async fn closed_peer_propagates_login_and_reply_write_failures() {
 }
 
 #[tokio::test]
-async fn cloned_configs_create_independent_concurrent_exchanges() {
+async fn cloned_configs_create_independent_interleaved_exchanges() {
     let factory = Arc::new(Factory::default());
     for id in [1, 2] {
         factory.scripts.lock().unwrap().push_back(vec![
@@ -397,12 +491,7 @@ async fn cloned_configs_create_independent_concurrent_exchanges() {
 
 #[tokio::test]
 async fn cancelling_after_login7_releases_context() {
-    let factory = Arc::new(Factory::default());
-    factory
-        .scripts
-        .lock()
-        .unwrap()
-        .push_back(vec![initial(false)]);
+    let factory = factory(vec![initial(false)]);
     let (stream, mut peer) = duplex(4096);
     reply(&mut peer, PRELOGIN).await;
     let login = Client::connect(config(factory.clone()), stream.compat_write());
@@ -440,6 +529,6 @@ async fn conventional_login_still_drains_done_and_surfaces_server_errors() {
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].0, 0x10);
     assert_eq!(writes[0].1[25] & 0x80, 0);
-    let (result, _) = connect(config, &[&[ERROR, DONE].concat()]).await;
+    let (result, _) = connect(config, &[&[ERROR, DONE_ERROR].concat()]).await;
     assert_eq!(result.unwrap_err().code(), Some(18456));
 }
