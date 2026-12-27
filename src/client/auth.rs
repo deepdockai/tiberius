@@ -1,4 +1,5 @@
 use secrecy::{ExposeSecret, SecretString};
+use std::{fmt, sync::Arc};
 use zeroize::Zeroize;
 
 /// Build a `SecretString` from owned bytes without leaving an un-zeroized copy
@@ -62,11 +63,53 @@ impl PartialEq for WindowsAuth {
 #[cfg(any(all(windows, feature = "winauth"), all(unix, feature = "sspi-rs"), doc))]
 impl Eq for WindowsAuth {}
 
+/// A pending operation in a caller-supplied SSPI login.
+pub type AuthFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = crate::Result<T>> + Send + 'a>>;
+
+/// Shared by cloned configurations. Each login gets its own exchange.
+pub trait SspiClientFactory: Send + Sync {
+    /// Create a fresh context for the target service principal (`MSSQLSvc/host:port`).
+    fn create<'a>(&'a self, spn: &'a str) -> AuthFuture<'a, Box<dyn SspiClient>>;
+}
+
+impl fmt::Debug for dyn SspiClientFactory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SspiClientFactory")
+    }
+}
+
+/// One login's SSPI context, dropped on success, failure or cancellation.
+pub trait SspiClient: Send {
+    /// Start with `None`, then process each server challenge. The initial call
+    /// counts toward the limit of eight calls per login.
+    fn step<'a>(&'a mut self, challenge: Option<&'a [u8]>) -> AuthFuture<'a, SspiStep>;
+}
+
+/// The result of one SSPI step.
+pub struct SspiStep {
+    /// At most 65,535 bytes. The initial token must be present and nonempty.
+    /// Later, `None` sends nothing and `Some(vec![])` sends an empty SSPI packet.
+    pub token: Option<Vec<u8>>,
+    /// The client context must be complete when the server finishes login.
+    pub complete: bool,
+}
+
+impl fmt::Debug for SspiStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SspiStep")
+            .field("complete", &self.complete)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Defines the method of authentication to the server.
 #[derive(Clone, Debug)]
 pub enum AuthMethod {
     /// Authenticate directly with SQL Server.
     SqlServer(SqlServerAuth),
+    /// Integrated authentication supplied by the caller. Equality uses factory identity.
+    Sspi(Arc<dyn SspiClientFactory>),
     /// Authenticate with Windows credentials. On Windows this uses SSPI via the
     /// `winauth` feature; on Unix it uses NTLM (no Kerberos) via the `sspi-rs`
     /// feature.
@@ -96,12 +139,13 @@ pub enum AuthMethod {
 }
 
 // `SecretString` has no `PartialEq`, so `AuthMethod`'s public equality is
-// hand-written. It mirrors the old derived behaviour: same variant + equal
-// fields (secrets compared via their exposed plaintext).
+// hand-written. Existing variants keep their value comparisons. Opaque SSPI
+// factories can only be compared by identity.
 impl PartialEq for AuthMethod {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::SqlServer(a), Self::SqlServer(b)) => a == b,
+            (Self::Sspi(a), Self::Sspi(b)) => Arc::ptr_eq(a, b),
             #[cfg(any(all(windows, feature = "winauth"), all(unix, feature = "sspi-rs"), doc))]
             (Self::Windows(a), Self::Windows(b)) => a == b,
             #[cfg(any(

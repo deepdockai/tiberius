@@ -100,10 +100,6 @@ impl PacketHeader {
         }
     }
 
-    // Only the Windows integrated-auth (winauth) login path sends a standalone
-    // SSPI packet; every other auth path (including unix GSSAPI) wraps the token
-    // in a login packet. Gate the constructor so it compiles only there.
-    #[cfg(all(windows, feature = "winauth"))]
     pub fn sspi(id: u8) -> Self {
         Self {
             ty: PacketType::Sspi,
@@ -300,9 +296,6 @@ mod tests {
         assert_eq!(header.id, 5);
     }
 
-    // The `sspi` constructor only exists on the Windows integrated-auth path, so
-    // its test must be gated identically to the constructor itself.
-    #[cfg(all(windows, feature = "winauth"))]
     #[test]
     fn sspi_constructor() {
         let header = PacketHeader::sspi(9);
@@ -543,8 +536,6 @@ mod tests {
         assert_eq!(header.status(), PacketStatus::EndOfMessage);
     }
 
-    // `PacketHeader::sspi` only exists on the Windows integrated-auth path.
-    #[cfg(all(windows, feature = "winauth"))]
     #[test]
     fn sspi_header_type_and_status() {
         let header = PacketHeader::sspi(7);

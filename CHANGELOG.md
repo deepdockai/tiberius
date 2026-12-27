@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased (Deepdock)
+
+- `AuthMethod::Sspi` accepts a caller-supplied asynchronous context per login.
+  Follow-up steps can send a token, send an empty SSPI packet or send nothing.
+  The empty reply to a standalone NTLM-in-Negotiate final token is to be verified in the Windows lab.
+
 ## Version 0.13.0
 
 - feat: TLS trust configuration is revamped around two orthogonal axes plus a
